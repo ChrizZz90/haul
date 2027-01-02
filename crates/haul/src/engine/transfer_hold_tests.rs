@@ -21,6 +21,8 @@ use crate::db::{self, status, Settings};
 use crate::plugins::PluginManager;
 use crate::util::now_ms;
 
+#[path = "transfer_hold_loop_tests.rs"]
+mod loop_tests;
 #[path = "transfer_hold_probe_tests.rs"]
 mod probe_tests;
 

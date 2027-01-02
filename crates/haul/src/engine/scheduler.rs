@@ -243,7 +243,7 @@ impl Engine {
             if self.start_worker(next) {
                 started = true;
             } else if check_hold {
-                self.transfer_holds.clear_probe(next.id);
+                self.transfer_holds.release_transfer(next.id);
             }
         }
         started
@@ -309,7 +309,7 @@ impl Engine {
             if worker::run(&this, id, &c, &p).await {
                 this.script_state.ended();
             }
-            this.forget_worker(id, &p);
+            this.forget_worker(id, &p).await;
             let _ = tx.send(true);
             this.download_changed(id).await;
             this.check_hoster_limits().await;
@@ -331,8 +331,8 @@ impl Engine {
 
     /// Removes the worker of `id` from the active ones, if it is still the run with `progress`
     /// (a stuck run given up by `stop_worker` must not remove the next one).
-    fn forget_worker(&self, id: i64, progress: &Arc<Progress>) {
-        let released = self.transfer_holds.release_transfer(id);
+    async fn forget_worker(&self, id: i64, progress: &Arc<Progress>) {
+        self.release_transfer_hold(id).await;
         let removed = {
             let mut active = self.active.lock().unwrap();
             if active
@@ -345,10 +345,6 @@ impl Engine {
                 false
             }
         };
-        if released {
-            self.events.changed(Topic::Downloads);
-            self.wake.notify_one();
-        }
         if removed && !self.hoster_waits.lock().unwrap().is_empty() {
             self.wake_ip_watch();
         }
@@ -382,12 +378,10 @@ impl Engine {
             // slot stays taken until the server restarts.
             tracing::warn!(id, "worker did not stop within 15 s, aborting it");
             let gone = self.active.lock().unwrap().remove(&id);
-            self.transfer_holds.release_transfer(id);
             if let Some(a) = gone {
                 a.task.abort();
             }
-            self.events.changed(Topic::Downloads);
-            self.wake.notify_one();
+            self.release_transfer_hold(id).await;
         }
     }
 }

@@ -342,7 +342,8 @@ export interface PluginDefinition {
   maxFreeDownloads?: number;
   /**
    * Optional elapsed seconds after which one queued free download may probe in parallel while the
-   * active transfer is still running (e.g. RapidGator: 10 hours, K2S: 2 hours in JD).
+   * active transfer is still running (e.g. Keep2Share: 2 hours in JD; RapidGator: 10 hours as
+   * observed on very long downloads).
    */
   freeParallelAfterSecs?: number;
   /** `crawl` gets the account too (`ctx.account`), e.g. to list private folders. */

@@ -208,6 +208,9 @@ fn waiting_on(
         .engine
         .transfer_holds
         .blocking_for(&route, plugin.max_free_downloads, now)?;
+    if block.download_id == d.id {
+        return None;
+    }
     Some(WaitingOn {
         download_id: block.download_id,
         hoster: plugin.name.clone(),

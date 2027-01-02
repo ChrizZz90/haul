@@ -1,26 +1,26 @@
 //! Free-transfer concurrency holds per `(hoster, proxy_id)` route.
 //!
 //! Keeps `serial` strictly for the `resolve()` phase (API rate limits, captchas) while tracking
-//! active **free** transfers separately. When a hoster only allows N simultaneous free transfers
-//! (statically via `maxFreeDownloads`, or learned dynamically from `{ parallel: true }`), queued
-//! free downloads wait on the active transfer(s) instead of polling every 15 minutes.
+//! active **free** slots separately — both while resolving and during the HTTP transfer. When a
+//! hoster only allows N simultaneous free transfers (statically via `maxFreeDownloads`, or
+//! learned dynamically from `{ parallel: true }`), queued free downloads wait on the active
+//! slot(s) instead of polling every 15 minutes.
 //!
-//! For hosters where a very long free transfer unlocks a second slot (e.g. RapidGator after
-//! 10 hours, Keep2Share after 2 hours in JD), `freeParallelAfterSecs` lets exactly one queued
-//! download probe once that timer elapses; if rejected while the transfer is still running, the
-//! next probe backs off by `probe_backoff_ms` (default 1 hour) instead of looping in `hoster_waits`.
+//! For hosters where a very long free transfer unlocks a second slot (Keep2Share after 2 hours
+//! in JD; RapidGator after 10 hours as observed on multi-hour free downloads),
+//! `freeParallelAfterSecs` lets exactly one queued download probe once that timer elapses; if
+//! rejected while the transfer is still running, the next probe backs off by `probe_backoff_ms`
+//! (default 1 hour) instead of looping in `hoster_waits`.
 
-use std::collections::{HashMap, HashSet};
+mod paid;
+
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 
-use anyhow::Result;
+use crate::plugins::PluginManager;
 
-use super::accounts::TRAFFIC_REFRESH_MS;
-use super::{multihoster, Engine};
-use crate::db;
-use crate::plugins::{Plugin, PluginManager};
-use crate::util::now_ms;
+pub(crate) use paid::PaidRoutes;
 
 /// Default backoff before retrying a timed parallel probe that was still rejected while active.
 pub(super) const PROBE_BACKOFF_MS: i64 = 60 * 60 * 1000;
@@ -41,15 +41,17 @@ pub(crate) struct BlockInfo {
     pub(crate) retry_at: Option<i64>,
 }
 
-struct ActiveTransfer {
+struct ActiveSlot {
     download_id: i64,
     next_probe_at: Option<i64>,
+    /// `false` while resolving (slot reserved), `true` once HTTP transfer begins.
+    transferring: bool,
 }
 
 #[derive(Default)]
 struct RouteHolds {
-    active: Vec<ActiveTransfer>,
-    /// Learned when a plugin throws `{ parallel: true }` while `active.len()` transfers run.
+    active: Vec<ActiveSlot>,
+    /// Learned when a plugin throws `{ parallel: true }` while transfers run on this route.
     dynamic_cap: Option<usize>,
     /// Download ID currently performing a timed parallel probe (prevents a thundering herd).
     probing: Option<i64>,
@@ -71,7 +73,7 @@ impl RouteHolds {
             return None;
         }
         let last = self.active.last()?;
-        if self.probing.is_some() {
+        if self.probing.is_some() || !last.transferring {
             return Some(BlockInfo {
                 download_id: last.download_id,
                 retry_at: None,
@@ -115,61 +117,104 @@ impl TransferHolds {
         self.probe_backoff_ms.store(ms, Ordering::Relaxed);
     }
 
-    /// Registers an active free transfer for `route`. Always call BEFORE releasing the resolve
-    /// `serial` turn so no second download can slip in between.
+    /// Registers an active free transfer for `route`, promoting any resolving reservation and
+    /// releasing reservations/probes left on other routes (e.g. after a mirror was promoted).
+    /// Returns any other routes that were released.
     pub(super) fn register_free_transfer(
         &self,
         route: HosterRoute,
         download_id: i64,
         parallel_after_secs: Option<u64>,
         now: i64,
-    ) {
+    ) -> Vec<HosterRoute> {
         let next_probe_at = parallel_after_secs.map(|s| now.saturating_add(s as i64 * 1000));
         let mut routes = self.routes.lock().unwrap();
+        let mut released = Vec::new();
+        routes.retain(|r, entry| {
+            if *r == route {
+                return true;
+            }
+            let before = entry.active.len();
+            entry.active.retain(|t| t.download_id != download_id);
+            let mut changed = entry.active.len() != before;
+            if entry.probing == Some(download_id) {
+                entry.probing = None;
+                changed = true;
+            }
+            if changed {
+                released.push(r.clone());
+            }
+            !(entry.active.is_empty() && entry.probing.is_none())
+        });
         let entry = routes.entry(route).or_default();
         if entry.probing == Some(download_id) {
             entry.probing = None;
         }
-        if !entry.active.iter().any(|t| t.download_id == download_id) {
-            entry.active.push(ActiveTransfer {
+        if let Some(slot) = entry
+            .active
+            .iter_mut()
+            .find(|t| t.download_id == download_id)
+        {
+            slot.transferring = true;
+            slot.next_probe_at = next_probe_at;
+        } else {
+            entry.active.push(ActiveSlot {
                 download_id,
                 next_probe_at,
+                transferring: true,
             });
         }
+        released
     }
 
-    /// Releases a download's transfer hold (and clears any probe flag it owned).
-    /// Returns `true` if a hold or probe was removed.
-    pub(super) fn release_transfer(&self, download_id: i64) -> bool {
+    /// Releases a download's transfer hold, resolving reservation, or probe claim.
+    /// Returns every route where something was removed.
+    pub(super) fn release_transfer(&self, download_id: i64) -> Vec<HosterRoute> {
         let mut routes = self.routes.lock().unwrap();
-        let mut changed = false;
-        routes.retain(|_, entry| {
+        let mut released = Vec::new();
+        routes.retain(|route, entry| {
             let before = entry.active.len();
             entry.active.retain(|t| t.download_id != download_id);
-            if entry.active.len() != before {
-                changed = true;
-            }
+            let mut changed = entry.active.len() != before;
             if entry.probing == Some(download_id) {
                 entry.probing = None;
                 changed = true;
             }
+            if changed {
+                released.push(route.clone());
+            }
             !(entry.active.is_empty() && entry.probing.is_none())
         });
-        changed
+        released
     }
 
-    /// Clears a probe claim if the probing worker stopped or resolved as paid before transferring.
-    pub(super) fn clear_probe(&self, download_id: i64) -> bool {
+    /// Releases only non-transferring reservations and probe claims owned by `download_id`.
+    /// Returns every route where something was removed.
+    pub(super) fn release_resolving(&self, download_id: i64) -> Vec<HosterRoute> {
         let mut routes = self.routes.lock().unwrap();
-        let mut changed = false;
-        routes.retain(|_, entry| {
+        let mut released = Vec::new();
+        routes.retain(|route, entry| {
+            let before = entry.active.len();
+            entry
+                .active
+                .retain(|t| !(t.download_id == download_id && !t.transferring));
+            let mut changed = entry.active.len() != before;
             if entry.probing == Some(download_id) {
                 entry.probing = None;
                 changed = true;
             }
+            if changed {
+                released.push(route.clone());
+            }
             !(entry.active.is_empty() && entry.probing.is_none())
         });
-        changed
+        released
+    }
+
+    /// Whether any slot (resolving or transferring) is currently tracked on `route`.
+    pub(super) fn has_active(&self, route: &HosterRoute) -> bool {
+        let routes = self.routes.lock().unwrap();
+        routes.get(route).is_some_and(|e| !e.active.is_empty())
     }
 
     /// Whether queued free downloads on `route` are currently blocked.
@@ -183,8 +228,9 @@ impl TransferHolds {
         routes.get(route)?.blocking(max_free, now)
     }
 
-    /// Checks whether `download_id` may start on `route`. When at cap and a timed probe has
-    /// elapsed, claims the single probe slot so other queued downloads keep waiting.
+    /// Checks whether `download_id` may start on `route` and reserves a resolving slot if capped.
+    /// When at cap and a timed probe on a transferring slot has elapsed, claims the single probe
+    /// slot so other queued downloads keep waiting. Idempotent for the same `download_id`.
     pub(super) fn try_acquire_start(
         &self,
         route: &HosterRoute,
@@ -193,13 +239,24 @@ impl TransferHolds {
         now: i64,
     ) -> bool {
         let mut routes = self.routes.lock().unwrap();
-        let Some(entry) = routes.get_mut(route) else {
+        if max_free.is_none() && !routes.contains_key(route) {
             return true;
-        };
+        }
+        let entry = routes.entry(route.clone()).or_default();
         let Some(cap) = entry.effective_cap(max_free) else {
             return true;
         };
+        if entry.active.iter().any(|t| t.download_id == download_id)
+            || entry.probing == Some(download_id)
+        {
+            return true;
+        }
         if entry.active.len() < cap {
+            entry.active.push(ActiveSlot {
+                download_id,
+                next_probe_at: None,
+                transferring: false,
+            });
             return true;
         }
         if entry.probing.is_some() {
@@ -208,7 +265,7 @@ impl TransferHolds {
         let Some(last) = entry.active.last() else {
             return true;
         };
-        if last.next_probe_at.is_some_and(|t| t <= now) {
+        if last.transferring && last.next_probe_at.is_some_and(|t| t <= now) {
             entry.probing = Some(download_id);
             true
         } else {
@@ -218,9 +275,9 @@ impl TransferHolds {
 
     /// Handles a `{ parallel: true }` hoster limit error.
     ///
-    /// Returns `Some(fallback_secs)` when no active Haul transfer exists on `route` (caller should
-    /// fall back to the normal `HosterWait` / `hoster_waits` path). Returns `None` when handled as
-    /// a live dependency on active transfer(s).
+    /// Returns `Some(fallback_secs)` when no other transferring Haul download exists on `route`
+    /// (caller falls back to `HosterWait` / `hoster_waits`). Returns `None` when handled as a
+    /// live dependency on active transfer(s).
     pub(super) fn on_parallel_limit(
         &self,
         route: &HosterRoute,
@@ -232,21 +289,41 @@ impl TransferHolds {
         let Some(entry) = routes.get_mut(route) else {
             return Some(fallback_secs);
         };
-        if entry.active.is_empty() {
+        entry
+            .active
+            .retain(|t| !(t.download_id == download_id && !t.transferring));
+        let other_transferring = entry
+            .active
+            .iter()
+            .filter(|t| t.download_id != download_id && t.transferring)
+            .count();
+        if other_transferring == 0 {
             if entry.probing == Some(download_id) {
                 entry.probing = None;
             }
+            if entry.active.is_empty() && entry.probing.is_none() {
+                routes.remove(route);
+            }
             return Some(fallback_secs);
         }
+        let until = now.saturating_add(self.probe_backoff_ms.load(Ordering::Relaxed));
         if entry.probing == Some(download_id) {
             entry.probing = None;
-            let until = now.saturating_add(self.probe_backoff_ms.load(Ordering::Relaxed));
-            for active in &mut entry.active {
+            for active in entry.active.iter_mut().filter(|t| t.transferring) {
                 active.next_probe_at = Some(until);
             }
         } else {
-            let count = entry.active.len().max(1);
-            entry.dynamic_cap = Some(entry.dynamic_cap.map_or(count, |c| c.min(count)).max(1));
+            entry.dynamic_cap = Some(
+                entry
+                    .dynamic_cap
+                    .map_or(other_transferring, |c| c.min(other_transferring))
+                    .max(1),
+            );
+            for active in entry.active.iter_mut().filter(|t| t.transferring) {
+                if active.next_probe_at.is_some_and(|t| t <= now) {
+                    active.next_probe_at = Some(until);
+                }
+            }
         }
         None
     }
@@ -271,83 +348,5 @@ impl TransferHolds {
             })
             .map(|(route, _)| route.clone())
             .collect()
-    }
-}
-
-/// Snapshot of enabled accounts that can serve a link through a paid route (own non-free account
-/// or non-skipped multihoster), so free-transfer holds never block paid downloads.
-#[derive(Default)]
-pub(crate) struct PaidRoutes {
-    own_plugins: HashSet<String>,
-    multihoster_hosts: Vec<String>,
-}
-
-impl PaidRoutes {
-    pub(crate) fn covers_hoster(&self, plugin: Option<&Plugin>) -> bool {
-        let Some(p) = plugin else { return false };
-        if self.own_plugins.contains(&p.id) {
-            return true;
-        }
-        if self.multihoster_hosts.is_empty() {
-            return false;
-        }
-        let domains: Vec<String> = p
-            .domains
-            .iter()
-            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
-            .collect();
-        multihoster::covering(&self.multihoster_hosts, &domains).is_some()
-    }
-
-    pub(crate) fn covers(&self, plugin: Option<&Plugin>, url: &str) -> bool {
-        if let Some(p) = plugin {
-            if self.own_plugins.contains(&p.id) {
-                return true;
-            }
-        }
-        if self.multihoster_hosts.is_empty() {
-            return false;
-        }
-        let domains = multihoster::link_domains(url, plugin);
-        multihoster::covering(&self.multihoster_hosts, &domains).is_some()
-    }
-}
-
-impl Engine {
-    /// Snapshot of currently usable paid routes for scheduler/API free-hold checks.
-    pub(crate) async fn paid_routes(&self) -> Result<PaidRoutes> {
-        let rows = db::accounts_by_priority(&self.db).await?;
-        let now = now_ms();
-        let skips = self.multihoster_skips.lock().unwrap().clone();
-        let mut own_plugins = HashSet::new();
-        let mut multihoster_hosts = Vec::new();
-        for a in rows
-            .into_iter()
-            .filter(|a| a.enabled && a.status != "invalid")
-        {
-            let Some(plugin) = self.plugins.get(&a.plugin_id) else {
-                continue;
-            };
-            if plugin.multihoster {
-                for host in a.host_list() {
-                    let skipped = skips
-                        .get(&(a.id, host.clone()))
-                        .is_some_and(|(until, _)| *until > now);
-                    if !skipped {
-                        multihoster_hosts.push(host);
-                    }
-                }
-                continue;
-            }
-            let out_of_traffic = a.traffic_left.is_some_and(|t| t <= 0)
-                && a.checked_at.is_some_and(|t| t + TRAFFIC_REFRESH_MS > now);
-            if a.premium != Some(false) && !out_of_traffic {
-                own_plugins.insert(a.plugin_id);
-            }
-        }
-        Ok(PaidRoutes {
-            own_plugins,
-            multihoster_hosts,
-        })
     }
 }

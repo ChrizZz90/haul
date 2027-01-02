@@ -46,7 +46,7 @@ export default definePlugin({
 | `accountRequired` | without an account, links are not even tried |
 | `serial` | run calls without an account one at a time too (hosters that rate-limit guests) |
 | `maxFreeDownloads` | maximum simultaneous free transfers per exit IP / proxy profile (unset = unlimited) |
-| `freeParallelAfterSecs` | optional elapsed seconds before one queued free download probes in parallel while active (e.g. RapidGator 10 h, Keep2Share 2 h) |
+| `freeParallelAfterSecs` | optional elapsed seconds before one queued free download probes in parallel while active (e.g. Keep2Share 2 h in JD, RapidGator 10 h on very long downloads) |
 | `crawlWithAccount` | `crawl` gets the account, e.g. to list private folders |
 | `multihoster` | a debrid service, see [Multihosters](#multihosters) |
 | `account` | the account form: `userLabel`, `secretLabel`, `help`, and `secretMultiline` for a text area (exported cookies) |

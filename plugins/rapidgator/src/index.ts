@@ -268,10 +268,11 @@ export default definePlugin({
   domains: ['rapidgator.net', 'rg.to', 'rapidgator.asia'],
   matches: [FILE],
   accountRequired: false,
-  // Without premium one file at a time (pyLoad IP_BLOCKED_ERROR_PATTERN, JD controlMaxFreeDownloads).
+  // Free mode states one file at a time (pyLoad RapidgatorNet.py; JD uses freeRunning + 1).
   serial: true,
   maxFreeDownloads: 1,
-  // JD RapidGatorNet: FREE_RECONNECTWAIT_GENERAL_MILLIS * 10 (10 hours) before a second slot may try.
+  // Observed on multi-hour (3–4 GB) free downloads where a second download succeeds after ~10 h.
+  // (Not from JD: JD's 10-hour constant only prunes blockedIPsMap.)
   freeParallelAfterSecs: 10 * 3600,
   account: {
     userLabel: { de: 'E-Mail', en: 'E-mail' },

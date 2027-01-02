@@ -28,25 +28,6 @@ impl Link {
         Some(wait_for_pause(until, message))
     }
 
-    /// Whether this link's hoster currently holds free downloads on `proxy_id`.
-    pub(super) fn transfer_blocked(&self, engine: &Engine, proxy_id: Option<i64>) -> bool {
-        let Some(plugin_id) = self.plugin_id(engine) else {
-            return false;
-        };
-        let max_free = engine
-            .plugins
-            .get(&plugin_id)
-            .and_then(|p| p.max_free_downloads);
-        let route = crate::engine::HosterRoute {
-            hoster: plugin_id,
-            proxy_id,
-        };
-        engine
-            .transfer_holds
-            .blocking_for(&route, max_free, crate::util::now_ms())
-            .is_some()
-    }
-
     /// A limit of the hoster holds for this link's hoster, whichever link the download shows.
     pub(super) fn keep_wait(
         &self,
@@ -130,22 +111,24 @@ pub(super) async fn routed(
     Ok(route)
 }
 
-/// The failure to keep when every link failed: the soonest wait, then a retry, a refusal, offline.
-pub(super) fn best_failure(failures: Vec<Failure>) -> Failure {
-    fn rank(f: &Failure) -> (u8, i64) {
+/// The failure to keep when every link failed: the soonest wait, then a retry, then a transfer
+/// hold (unless retries are exhausted, so a broken mirror cannot fail a file whose main hoster is
+/// merely busy), then a refusal, offline.
+pub(super) fn best_failure(failures: Vec<Failure>, retries_exhausted: bool) -> Failure {
+    let rank = |f: &Failure| -> (u8, i64) {
         match f {
             Failure::Wait(_, secs)
             | Failure::HosterWait(_, secs)
             | Failure::ParallelLimit(_, secs) => {
                 (0, crate::util::now_ms().saturating_add(*secs as i64 * 1000))
             }
-            Failure::TransferWait => (0, i64::MAX),
             Failure::Retry(_) | Failure::Busy(_) => (1, 0),
-            Failure::Fail(_) => (2, 0),
-            Failure::Offline(_) => (3, 0),
-            Failure::Cancelled => (4, 0),
+            Failure::TransferWait => (if retries_exhausted { 0 } else { 2 }, i64::MAX),
+            Failure::Fail(_) => (3, 0),
+            Failure::Offline(_) => (4, 0),
+            Failure::Cancelled => (5, 0),
         }
-    }
+    };
     failures
         .into_iter()
         .min_by_key(rank)

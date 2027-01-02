@@ -94,7 +94,8 @@ pub(super) async fn resolve(
         let alone = links.len() == 1;
         links.retain(|l| !asked.contains(&l.url));
         if links.is_empty() {
-            return Err(best_failure(failures));
+            let exhausted = d.attempts >= engine.settings().max_retries as i64;
+            return Err(best_failure(failures, exhausted));
         }
         let mut free = Vec::new();
         for link in links {
@@ -129,21 +130,61 @@ pub(super) async fn resolve(
             free_fallback: true,
             ..job
         };
-        for (link, ready) in free {
-            if let Some(wait) = link.hoster_wait(engine).filter(|_| !alone) {
-                failures.push(wait);
-                continue;
-            }
-            if !alone && link.transfer_blocked(engine, proxy.map(|p| p.id)) {
+        if let Some((link, route)) =
+            try_free_links(engine, d, free, alone, proxy, &job, cancel, &mut failures).await?
+        {
+            return routed(engine, d, link, route, false).await;
+        }
+    }
+}
+
+/// Tries each link that has no paid route, holding a free slot while resolving.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "links from the paid pass and their shared try context"
+)]
+async fn try_free_links(
+    engine: &Arc<Engine>,
+    d: &Download,
+    free: Vec<(Link, Ready)>,
+    alone: bool,
+    proxy: Option<&ProxyProfile>,
+    job: &Job<'_>,
+    cancel: &CancellationToken,
+    failures: &mut Vec<Failure>,
+) -> Result<Option<(Link, Route)>, Failure> {
+    for (link, ready) in free {
+        if let Some(wait) = link.hoster_wait(engine).filter(|_| !alone) {
+            failures.push(wait);
+            continue;
+        }
+        if let Some(plugin) = &ready.hoster {
+            let route = super::HosterRoute {
+                hoster: plugin.id.clone(),
+                proxy_id: proxy.map(|p| p.id),
+            };
+            if !engine.transfer_holds.try_acquire_start(
+                &route,
+                d.id,
+                plugin.max_free_downloads,
+                crate::util::now_ms(),
+            ) {
                 failures.push(Failure::TransferWait);
                 continue;
             }
-            match free_route(engine, d, &link.url, ready, proxy, &job, cancel).await? {
-                Ok(route) => return routed(engine, d, link, route, false).await,
-                Err(f) => failures.push(link.keep_wait(engine, d.id, proxy.map(|p| p.id), f)),
+        }
+        match free_route(engine, d, &link.url, ready, proxy, job, cancel).await? {
+            Ok(route) => return Ok(Some((link, route))),
+            Err(f) => {
+                failures.push(link.keep_wait(engine, d.id, proxy.map(|p| p.id), f));
+                if !engine.transfer_holds.release_resolving(d.id).is_empty() {
+                    engine.events.changed(Topic::Downloads);
+                    engine.wake();
+                }
             }
         }
     }
+    Ok(None)
 }
 
 /// Own premium account and multihosters of one link, without a free download.

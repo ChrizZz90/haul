@@ -28,6 +28,8 @@ use crate::util::{self, now_ms};
 
 /// How long a download waits for a server that is busy with another one of Haul's.
 const SERVER_BUSY_SECS: u64 = 15;
+/// Backoff before retrying a `TransferWait` when the scheduler would otherwise restart it at once.
+const TRANSFER_REQUEUE_WAIT_SECS: u64 = 60;
 
 #[derive(Debug)]
 pub enum Failure {
@@ -264,13 +266,19 @@ async fn end_attempt(engine: &Engine, id: i64, f: Failure) -> Result<()> {
     record_failure(engine, &d, f, max).await
 }
 
-async fn requeue_for_transfer(engine: &Engine, id: i64, running: [&str; 2]) -> Result<()> {
+async fn requeue_for_transfer(engine: &Engine, d: &Download, running: [&str; 2]) -> Result<()> {
+    let retry_at = if engine.would_restart_despite_hold(d).await? {
+        Some(now_ms() + TRANSFER_REQUEUE_WAIT_SECS as i64 * 1000)
+    } else {
+        None
+    };
     sqlx::query(
-        "UPDATE downloads SET status = ?, retry_at = NULL, error = NULL
+        "UPDATE downloads SET status = ?, retry_at = ?, error = NULL
          WHERE id = ? AND status IN (?, ?)",
     )
     .bind(status::QUEUED)
-    .bind(id)
+    .bind(retry_at)
+    .bind(d.id)
     .bind(running[0])
     .bind(running[1])
     .execute(&engine.db)
@@ -349,7 +357,7 @@ async fn record_failure(engine: &Engine, d: &Download, f: Failure, max: i64) -> 
             )
         }
         Failure::TransferWait | Failure::ParallelLimit(..) => {
-            return requeue_for_transfer(engine, id, running).await;
+            return requeue_for_transfer(engine, d, running).await;
         }
         Failure::Busy(_) | Failure::Cancelled => return Ok(()),
     };
@@ -463,7 +471,7 @@ async fn execute(
     // With a wrong checksum it is asked: file or checksum may be corrected by now.
     let loaded = loaded_before(engine, id).await?;
     if let Some(size) = loaded.filter(|_| d.hash_ok != Some(false)) {
-        engine.transfer_holds.clear_probe(id);
+        engine.release_transfer_hold(id).await;
         progress.slot.set_turn(false);
         cancellable(cancel, engine.room_for(id, progress, size)).await??;
         progress.done.store(size, Ordering::Relaxed);
@@ -480,6 +488,7 @@ async fn execute(
 
     // 0. A video site's link goes to yt-dlp instead.
     if super::video::is_video(engine, &d, proxy, cancel).await? {
+        engine.release_transfer_hold(id).await;
         return super::video::run(engine, &d, cancel, progress).await;
     }
 
@@ -502,11 +511,18 @@ async fn execute(
             hoster: plugin_id,
             proxy_id: pkg.proxy_id,
         };
-        engine
-            .transfer_holds
-            .register_free_transfer(route, id, parallel_after, now_ms());
+        let released =
+            engine
+                .transfer_holds
+                .register_free_transfer(route, id, parallel_after, now_ms());
+        if !released.is_empty() {
+            if let Err(e) = engine.wake_transfer_waits(&released).await {
+                tracing::error!(id, "failed to wake transfer waits: {e:#}");
+            }
+            engine.wake();
+        }
     } else {
-        engine.transfer_holds.clear_probe(id);
+        engine.release_transfer_hold(id).await;
     }
     progress.slot.set_turn(false);
     engine.events.changed(Topic::Downloads);
@@ -708,10 +724,7 @@ async fn execute(
         decrypt: decrypt.clone(),
     });
     let failure = transfer.run(first).await?;
-    if engine.transfer_holds.release_transfer(id) {
-        engine.events.changed(Topic::Downloads);
-        engine.wake();
-    }
+    engine.release_transfer_hold(id).await;
     if cancel.is_cancelled() {
         return Err(Failure::Cancelled);
     }
